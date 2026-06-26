@@ -3073,7 +3073,12 @@ class ControllerScreenState(ControllerInputState):
         super().__init__(controller_screen, state)
         self.controller_screen = controller_screen
 
-    _FONT_PATH = "/usr/share/fonts/google-noto-vf/NotoSansMono[wght].ttf"
+    _FONT_CANDIDATES = [
+        os.path.join(os.path.dirname(__file__), "..", "..", "..", "Assets", "Fonts", "Roboto-Regular.ttf"),
+        "/usr/share/fonts/google-noto-vf/NotoSansMono[wght].ttf",
+        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+        "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf",
+    ]
 
     def set_image(self, image: "InputImage", update: bool = True) -> None:
         if self.image is not None:
@@ -3131,17 +3136,31 @@ class ControllerScreenState(ControllerInputState):
             else:
                 text = text_mode
 
+            font_settings = self.controller_screen.get_font_settings()
+            font_color = tuple(font_settings.get("color", [255, 255, 255])) + (255,)
+            manual_size = font_settings.get("size")
+            font_path = font_settings.get("path") or next(
+                (p for p in self._FONT_CANDIDATES if os.path.isfile(p)), None
+            )
+
             draw = ImageDraw.Draw(background)
             padding_x = 16
             padding_y = 6
-            font_size = screen_height - padding_y * 2
+
             try:
-                while font_size > 6:
-                    font = ImageFont.truetype(self._FONT_PATH, font_size)
+                if manual_size:
+                    font = ImageFont.truetype(font_path, manual_size) if font_path else ImageFont.load_default()
                     bbox = draw.textbbox((0, 0), text, font=font)
-                    if (bbox[2] - bbox[0]) <= screen_width - padding_x * 2:
-                        break
-                    font_size -= 1
+                else:
+                    font_size = screen_height - padding_y * 2
+                    while font_size > 6:
+                        font = ImageFont.truetype(font_path, font_size) if font_path else ImageFont.load_default()
+                        bbox = draw.textbbox((0, 0), text, font=font)
+                        if (bbox[2] - bbox[0]) <= screen_width - padding_x * 2:
+                            break
+                        if not font_path:
+                            break
+                        font_size -= 1
             except Exception:
                 font = ImageFont.load_default()
                 bbox = draw.textbbox((0, 0), text, font=font)
@@ -3150,7 +3169,7 @@ class ControllerScreenState(ControllerInputState):
             text_h = bbox[3] - bbox[1]
             x = (screen_width - text_w) / 2
             y = (screen_height - text_h) / 2 - bbox[1]
-            draw.text((x, y), text, font=font, fill=(255, 255, 255, 255))
+            draw.text((x, y), text, font=font, fill=font_color)
 
         return background
 
@@ -3178,6 +3197,12 @@ class ControllerScreen(ControllerInput):
             return None
         config = self.identifier.get_config(self.deck_controller.active_page)
         return config.get("text_mode", None)
+
+    def get_font_settings(self) -> dict:
+        if self.deck_controller.active_page is None:
+            return {}
+        config = self.identifier.get_config(self.deck_controller.active_page)
+        return config.get("font", {})
 
     def _schedule_clock_tick(self):
         if self._clock_timer is not None:
