@@ -27,6 +27,7 @@ from gi.repository import Gtk, Adw
 from src.windows.mainWindow.elements.KeyGrid import KeyGrid
 from src.windows.mainWindow.DeckPlus.ScreenBar import ScreenBar
 from src.windows.mainWindow.DeckPlus.DialBox import DialBox
+from src.windows.mainWindow.DeckNeo.NeoBar import NeoBar
 
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
@@ -44,7 +45,9 @@ class DeckConfig(Gtk.Box):
     def build(self):
         # Add key grid
         self.grid = KeyGrid(self.page_settings_page.deck_controller, self.page_settings_page)
-        self.append(self.grid)
+        self.grid_card = Gtk.Box(css_classes=["card"], margin_top=8, margin_bottom=4, margin_start=8, margin_end=8)
+        self.grid_card.append(self.grid)
+        self.append(self.grid_card)
 
         if self.page_settings_page.deck_controller.deck.is_touch():
             self.screenbar = ScreenBar(self.page_settings_page, Input.Touchscreen("sd-plus"))
@@ -52,3 +55,7 @@ class DeckConfig(Gtk.Box):
 
         self.dial_box = DialBox(self.page_settings_page.deck_controller, self.page_settings_page)
         self.append(self.dial_box)
+
+        if self.page_settings_page.deck_controller.deck.touch_key_count() > 0:
+            self.neo_bar = NeoBar(self.page_settings_page)
+            self.append(self.neo_bar)

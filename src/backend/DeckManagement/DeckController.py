@@ -16,6 +16,7 @@ import gc
 import statistics
 import threading
 import time
+from datetime import datetime as dt
 # Import Python modules
 from concurrent.futures import ThreadPoolExecutor
 from copy import copy
@@ -109,6 +110,30 @@ class MediaPlayerSetTouchscreenImageTask:
                 gl.deck_manager.connect_new_decks()
 
 @dataclass
+class MediaPlayerSetScreenImageTask:
+    deck_controller: "DeckController"
+    page: Page
+    native_image: bytes
+
+    n_failed_in_row: ClassVar[dict] = {}
+
+    def run(self):
+        try:
+            self.deck_controller.deck.set_screen_image(self.native_image)
+            self.native_image = None
+            del self.native_image
+            MediaPlayerSetScreenImageTask.n_failed_in_row = 0
+        except StreamDeck.TransportError as e:
+            log.error(f"Failed to set deck screen image. Error: {e}")
+            MediaPlayerSetScreenImageTask.n_failed_in_row += 1
+            if MediaPlayerSetScreenImageTask.n_failed_in_row > 5:
+                log.debug(f"Failed to set screen image for 5 times in a row for deck {self.deck_controller.serial_number()}. Removing controller")
+                self.deck_controller.deck.close()
+                self.deck_controller.media_player.running = False
+                gl.deck_manager.remove_controller(self.deck_controller)
+                gl.deck_manager.connect_new_decks()
+
+@dataclass
 class MediaPlayerSetImageTask:
     deck_controller: "DeckController"
     page: Page
@@ -157,6 +182,7 @@ class MediaPlayerThread(threading.Thread):
         self.tasks: list[MediaPlayerTask] = []
         self.image_tasks = {}
         self.touchscreen_task = None
+        self.screen_task = None
         self._wake_event = threading.Event()
 
         self.fps: list[float] = []
@@ -202,7 +228,7 @@ class MediaPlayerThread(threading.Thread):
             end = time.time()
 
             # Use low FPS when idle (no animated content, no pending tasks)
-            has_pending = bool(self.tasks or self.image_tasks or self.touchscreen_task)
+            has_pending = bool(self.tasks or self.image_tasks or self.touchscreen_task or self.screen_task)
             if has_pending or has_bg_video or getattr(self, '_cached_needs_ticks', False):
                 target_fps = self.FPS
             else:
@@ -294,6 +320,14 @@ class MediaPlayerThread(threading.Thread):
         )
         self._wake_event.set()
 
+    def add_screen_task(self, native_image: bytes):
+        self.screen_task = MediaPlayerSetScreenImageTask(
+            deck_controller=self.deck_controller,
+            page=self.deck_controller.active_page,
+            native_image=native_image
+        )
+        self._wake_event.set()
+
     def add_image_task(self, key_index: int, native_image: bytes):
         self.image_tasks[key_index] = MediaPlayerSetImageTask(
             deck_controller=self.deck_controller,
@@ -324,6 +358,12 @@ class MediaPlayerThread(threading.Thread):
             self.touchscreen_task.run()
             del self.touchscreen_task
             self.touchscreen_task = None
+
+        if self.screen_task is not None:
+            self.screen_task.run()
+            del self.screen_task
+            self.screen_task = None
+
     def check_connection(self):
         try:
             self.deck_controller.deck.get_firmware_version()
@@ -477,11 +517,16 @@ class DeckController:
         i.event_callback(*args, **kwargs)
 
     def key_event_callback(self, deck, key, *args, **kwargs):
+        if key >= self.deck.key_count():
+            touch_key_index = key - self.deck.key_count()
+            ident = Input.TouchKey(str(touch_key_index))
+            self.event_callback(ident, *args, **kwargs)
+            return
         coords = ControllerKey.Index_To_Coords(deck, key)
         if self.deck.rotation % 180 != 0:
             coords = (coords[1], coords[0])
         ident = Input.Key(f"{coords[0]}x{coords[1]}")
-        self.event_callback(ident,*args, **kwargs)
+        self.event_callback(ident, *args, **kwargs)
 
     def dial_event_callback(self, deck, dial, *args, **kwargs):
         ident = Input.Dial(str(dial))
@@ -512,6 +557,14 @@ class DeckController:
         if size is None:
             return (800, 100)
         size = max(size[0], 800), max(size[1], 100)
+        return size
+
+    @lru_cache(maxsize=None)
+    def get_screen_image_size(self) -> tuple[int]:
+        if not self.get_alive(): return
+        size = self.deck.screen_image_format().get("size")
+        if not size or size[0] == 0:
+            return (248, 58)
         return size
 
     # ------------ #
@@ -797,10 +850,10 @@ class DeckController:
             deck_stack_child = self.get_own_deck_stack_child()
             deck_config = deck_stack_child.page_settings.deck_config
             key_grid = deck_config.grid
-            deck_config.remove(key_grid)
+            deck_config.grid_card.remove(key_grid)
 
             deck_config.grid = KeyGrid(self, key_grid.page_settings_page)
-            deck_config.prepend(deck_config.grid)
+            deck_config.grid_card.prepend(deck_config.grid)
 
         if not self.get_alive(): return
         self.load_page(self.active_page)
@@ -883,8 +936,13 @@ class DeckController:
             touchscreen_size = self.get_touchscreen_image_size()
             empty = Image.new("RGB", touchscreen_size, (0, 0, 0))
             native_image = PILHelper.to_native_touchscreen_format(self.deck, empty)
-
             self.deck.set_touchscreen_image(native_image, x_pos=0, y_pos=0, width=touchscreen_size[0], height=touchscreen_size[1])
+
+        if self.deck.screen_image_format().get("size", (0, 0))[0] > 0:
+            screen_size = self.get_screen_image_size()
+            empty_screen = Image.new("RGB", screen_size, (0, 0, 0))
+            native_screen = PILHelper.to_native_screen_format(self.deck, empty_screen)
+            self.deck.set_screen_image(native_screen)
 
     def get_own_key_grid(self) -> KeyGrid:
         # Why not just lru_cache this? Because this would also cache the None that gets returned while the ui is still loading
@@ -2903,3 +2961,267 @@ class ControllerKeyState(ControllerInputState):
         self.label_manager.clear_labels()
         self.layout_manager.clear()
         self.background_manager.set_page_color(None)
+
+
+class ControllerTouchKeyState(ControllerInputState):
+    def __init__(self, controller_touch_key: "ControllerTouchKey", state: int):
+        super().__init__(controller_touch_key, state)
+
+    def get_color(self) -> tuple[int, int, int]:
+        if self.deck_controller.active_page is None:
+            return (0, 0, 0)
+        config = self.controller_input.identifier.get_config(self.deck_controller.active_page)
+        color = config.get("states", {}).get(str(self.state), {}).get("color", [0, 0, 0])
+        return tuple(color[:3])
+
+    def clear(self):
+        pass
+
+
+class ControllerTouchKey(ControllerInput):
+    def __init__(self, deck_controller: DeckController, ident: "Input.TouchKey"):
+        super().__init__(deck_controller, ControllerTouchKeyState, ident)
+        self.down_start_time: float = None
+        self.is_visual: bool = False
+
+    def on_hold_timer_end(self):
+        state = self.get_active_state()
+        state.own_actions_event_callback_threaded(event=Input.TouchKey.Events.HOLD_START)
+
+    @staticmethod
+    def Available_Identifiers(deck):
+        return map(str, range(deck.touch_key_count()))
+
+    def update(self):
+        color = self.get_active_state().get_color()
+        hw_index = self.identifier.index + self.deck_controller.deck.key_count()
+        try:
+            self.deck_controller.deck.set_key_color(hw_index, *color)
+        except Exception as e:
+            log.error(f"Failed to set touch key color: {e}")
+        self.set_ui_image(None)
+
+    def set_ui_image(self, image) -> None:
+        if recursive_hasattr(self, "deck_controller.own_deck_stack_child.page_settings.deck_config.neo_bar") and gl.app.main_win.get_mapped():
+            neo_bar = self.deck_controller.own_deck_stack_child.page_settings.deck_config.neo_bar
+            GLib.idle_add(neo_bar.update_touch_key, self.identifier.index, self.get_active_state().get_color())
+        else:
+            self.deck_controller.ui_image_changes_while_hidden[self.identifier] = None
+
+    def event_callback(self, press_state):
+        screensaver_was_showing = self.deck_controller.screen_saver.showing
+        if press_state:
+            self.deck_controller.screen_saver.on_key_change()
+        if screensaver_was_showing:
+            return
+
+        active_state = self.get_active_state()
+        if press_state:
+            self.down_start_time = time.time()
+            self.start_hold_timer()
+            active_state.own_actions_event_callback_threaded(
+                event=Input.TouchKey.Events.DOWN,
+                show_notifications=True
+            )
+        elif self.down_start_time is not None:
+            if time.time() - self.down_start_time >= self.deck_controller.hold_time:
+                active_state.own_actions_event_callback_threaded(event=Input.TouchKey.Events.HOLD_STOP)
+            else:
+                active_state.own_actions_event_callback_threaded(event=Input.TouchKey.Events.SHORT_UP)
+                self._switch_page_if_configured()
+            self.down_start_time = None
+            self.stop_hold_timer()
+            active_state.own_actions_event_callback_threaded(
+                event=Input.TouchKey.Events.UP,
+                show_notifications=False
+            )
+
+
+    def _switch_page_if_configured(self):
+        if self.deck_controller.active_page is None:
+            return
+        config = self.identifier.get_config(self.deck_controller.active_page)
+        target_page_name = config.get("target_page")
+        if not target_page_name:
+            pages = gl.page_manager.get_pages()
+            if not pages:
+                return
+            current = self.deck_controller.active_page.json_path
+            try:
+                idx = pages.index(current)
+            except ValueError:
+                return
+            if self.identifier.index == 0:
+                target = pages[(idx - 1) % len(pages)]
+            else:
+                target = pages[(idx + 1) % len(pages)]
+        else:
+            pages = gl.page_manager.get_pages()
+            matches = [p for p in pages if p.endswith(target_page_name) or target_page_name in p]
+            if not matches:
+                return
+            target = matches[0]
+        page = gl.page_manager.get_page(target, deck_controller=self.deck_controller)
+        if page:
+            self.deck_controller.load_page(page)
+
+
+class ControllerScreenState(ControllerInputState):
+    def __init__(self, controller_screen: "ControllerScreen", state: int):
+        self.image: InputImage = None
+        self.video: InputVideo = None
+        super().__init__(controller_screen, state)
+        self.controller_screen = controller_screen
+
+    _FONT_PATH = "/usr/share/fonts/google-noto-vf/NotoSansMono[wght].ttf"
+
+    def set_image(self, image: "InputImage", update: bool = True) -> None:
+        if self.image is not None:
+            self.image.close()
+        self.image = image
+        if update:
+            self.update()
+
+    def set_video(self, video: "InputVideo") -> None:
+        if self.video is not None:
+            self.video.close()
+        self.video = video
+
+    def get_image_size(self) -> tuple[int, int]:
+        return self.controller_screen.get_screen_dimensions()
+
+    def get_current_image(self) -> Image.Image:
+        screen_width, screen_height = self.controller_screen.get_screen_dimensions()
+
+        background_color = self.background_manager.get_composed_color()
+
+        if background_color[-1] < 255:
+            background = Image.new("RGBA", (screen_width, screen_height), (0, 0, 0, 0))
+        else:
+            background = None
+
+        if background_color[-1] > 0:
+            color_img = Image.new("RGBA", (screen_width, screen_height), color=tuple(background_color))
+            if background is None:
+                background = color_img
+            else:
+                background.paste(color_img, (0, 0), color_img)
+
+        if background is None:
+            background = Image.new("RGBA", (screen_width, screen_height), (0, 0, 0, 0))
+
+        if self.image is not None:
+            raw = self.image.get_raw_image()
+            if raw is not None:
+                background = self.layout_manager.add_image_to_background(image=raw, background=background)
+        elif self.video is not None:
+            raw = self.video.get_raw_image()
+            if raw is not None:
+                background = self.layout_manager.add_image_to_background(image=raw, background=background)
+
+        text_mode = self.controller_screen.get_text_mode()
+        if text_mode:
+            now = dt.now()
+            if text_mode == "clock":
+                text = now.strftime("%H:%M:%S")
+            elif text_mode == "date":
+                text = now.strftime("%Y-%m-%d")
+            elif text_mode == "datetime":
+                text = now.strftime("%Y-%m-%d %H:%M:%S")
+            else:
+                text = text_mode
+
+            draw = ImageDraw.Draw(background)
+            padding_x = 16
+            padding_y = 6
+            font_size = screen_height - padding_y * 2
+            try:
+                while font_size > 6:
+                    font = ImageFont.truetype(self._FONT_PATH, font_size)
+                    bbox = draw.textbbox((0, 0), text, font=font)
+                    if (bbox[2] - bbox[0]) <= screen_width - padding_x * 2:
+                        break
+                    font_size -= 1
+            except Exception:
+                font = ImageFont.load_default()
+                bbox = draw.textbbox((0, 0), text, font=font)
+
+            text_w = bbox[2] - bbox[0]
+            text_h = bbox[3] - bbox[1]
+            x = (screen_width - text_w) / 2
+            y = (screen_height - text_h) / 2 - bbox[1]
+            draw.text((x, y), text, font=font, fill=(255, 255, 255, 255))
+
+        return background
+
+    def update(self):
+        if self.controller_screen.get_active_state() is self:
+            self.controller_screen.update()
+
+    def clear(self):
+        pass
+
+
+class ControllerScreen(ControllerInput):
+    def __init__(self, deck_controller: DeckController, ident: "Input.Screen"):
+        super().__init__(deck_controller, ControllerScreenState, ident)
+        self._clock_timer: Timer = None
+
+    @staticmethod
+    def Available_Identifiers(deck):
+        if deck.screen_image_format().get("size", (0, 0))[0] > 0:
+            return ["sd-neo"]
+        return []
+
+    def get_text_mode(self) -> str | None:
+        if self.deck_controller.active_page is None:
+            return None
+        config = self.identifier.get_config(self.deck_controller.active_page)
+        return config.get("text_mode", None)
+
+    def _schedule_clock_tick(self):
+        if self._clock_timer is not None:
+            self._clock_timer.cancel()
+        if not self.deck_controller.get_alive():
+            return
+        if self.get_text_mode() in ("clock", "datetime"):
+            self._clock_timer = Timer(1.0, self._clock_tick)
+            self._clock_timer.daemon = True
+            self._clock_timer.start()
+
+    def _clock_tick(self):
+        if not self.deck_controller.get_alive():
+            return
+        self.update()
+        self._schedule_clock_tick()
+
+    def update(self) -> None:
+        image = self.get_current_image()
+
+        if image.mode == "RGBA":
+            bg = Image.new("RGB", image.size, (0, 0, 0))
+            bg.paste(image, (0, 0), image)
+            image = bg
+        else:
+            image = image.convert("RGB")
+
+        native = PILHelper.to_native_screen_format(self.deck_controller.deck, image)
+        self.deck_controller.media_player.add_screen_task(native)
+        self.set_ui_image(self.get_current_image())
+        self._schedule_clock_tick()
+
+    def generate_empty_image(self) -> Image.Image:
+        return Image.new("RGBA", self.get_screen_dimensions(), (0, 0, 0, 0))
+
+    def get_screen_dimensions(self) -> tuple[int, int]:
+        return self.deck_controller.get_screen_image_size()
+
+    def get_current_image(self) -> Image.Image:
+        return self.get_active_state().get_current_image()
+
+    def set_ui_image(self, image: Image.Image) -> None:
+        if recursive_hasattr(self, "deck_controller.own_deck_stack_child.page_settings.deck_config.neo_bar") and gl.app.main_win.get_mapped():
+            neo_bar = self.deck_controller.own_deck_stack_child.page_settings.deck_config.neo_bar
+            GLib.idle_add(neo_bar.screen_image.set_image, image)
+        else:
+            self.deck_controller.ui_image_changes_while_hidden[self.identifier] = image

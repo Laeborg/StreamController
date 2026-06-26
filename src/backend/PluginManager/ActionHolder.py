@@ -55,7 +55,9 @@ class ActionHolder:
         action_support = {
             Input.Key: ActionInputSupport.UNTESTED,
             Input.Dial: ActionInputSupport.UNTESTED,
-            Input.Touchscreen: ActionInputSupport.UNTESTED
+            Input.Touchscreen: ActionInputSupport.UNTESTED,
+            Input.TouchKey: ActionInputSupport.UNTESTED,
+            Input.Screen: ActionInputSupport.UNTESTED
         },
         *args, **kwargs):
         

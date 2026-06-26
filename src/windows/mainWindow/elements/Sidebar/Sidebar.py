@@ -26,7 +26,7 @@ from src.windows.mainWindow.elements.Sidebar.elements.ScreenEditor import Screen
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Gtk, Adw
+from gi.repository import Gtk, Adw, Gdk
 
 # Import Python modules
 from loguru import logger as log
@@ -177,6 +177,20 @@ class Sidebar(Adw.NavigationPage):
         self.configurator_stack.set_visible_child(self.screen_editor)
         self.screen_editor.load_for_identifier(identifier, state)
 
+    def load_for_touch_key(self, identifier: Input.TouchKey, state: int):
+        self.active_identifier = identifier
+        self.active_state = state
+        self.main_stack.set_visible_child(self.configurator_stack)
+        self.configurator_stack.set_visible_child(self.key_editor)
+        self.key_editor.load_for_identifier(identifier, state)
+
+    def load_for_screen(self, identifier: Input.Screen, state: int):
+        self.active_identifier = identifier
+        self.active_state = state
+        self.main_stack.set_visible_child(self.configurator_stack)
+        self.configurator_stack.set_visible_child(self.screen_editor)
+        self.screen_editor.load_for_identifier(identifier, state)
+
     def load_for_identifier(self, identifier: InputIdentifier, state: int):
         if isinstance(identifier, Input.Key):
             self.load_for_key(identifier, state)
@@ -184,6 +198,10 @@ class Sidebar(Adw.NavigationPage):
             self.load_for_dial(identifier, state)
         elif isinstance(identifier, Input.Touchscreen):
             self.load_for_touchscreen(identifier, state)
+        elif isinstance(identifier, Input.TouchKey):
+            self.load_for_touch_key(identifier, state)
+        elif isinstance(identifier, Input.Screen):
+            self.load_for_screen(identifier, state)
 
     def show_error(self):
         if self.main_stack.get_visible_child() == self.error_page:
@@ -236,6 +254,15 @@ class KeyEditor(Gtk.Box):
         self.label_editor = LabelEditor(sidebar, margin_top=25)
         self.main_box.append(self.label_editor)
 
+        self.touch_key_color_group = Adw.PreferencesGroup(title="LED Color", margin_top=25, margin_start=20, margin_end=20, margin_bottom=15)
+        self.touch_key_color_row = Adw.ActionRow(title="Color")
+        self.touch_key_color_dialog = Gtk.ColorDialog(with_alpha=False)
+        self.touch_key_color_button = Gtk.ColorDialogButton(dialog=self.touch_key_color_dialog, valign=Gtk.Align.CENTER)
+        self.touch_key_color_button.connect("notify::rgba", self.on_touch_key_color_changed)
+        self.touch_key_color_row.add_suffix(self.touch_key_color_button)
+        self.touch_key_color_group.add(self.touch_key_color_row)
+        self.main_box.append(self.touch_key_color_group)
+
         self.action_editor = ActionManager(sidebar, margin_top=25, width_request=400)
         self.main_box.append(self.action_editor)
 
@@ -279,13 +306,33 @@ class KeyEditor(Gtk.Box):
 
         self.remove_state_button.set_visible(self.state_switcher.get_n_states() > 1)
 
+    def on_touch_key_color_changed(self, button, _param):
+        controller = gl.app.main_win.get_active_controller()
+        if controller is None:
+            return
+        if not isinstance(self.sidebar.active_identifier, Input.TouchKey):
+            return
+        page = controller.active_page
+        if page is None:
+            return
+        ident = self.sidebar.active_identifier
+        rgba = button.get_rgba()
+        color = [int(rgba.red * 255), int(rgba.green * 255), int(rgba.blue * 255)]
+        state = self.sidebar.active_state
+        page.dict.setdefault(ident.input_type, {}).setdefault(ident.json_identifier, {}).setdefault("states", {}).setdefault(str(state), {})
+        page.dict[ident.input_type][ident.json_identifier]["states"][str(state)]["color"] = color
+        page.save()
+        c_input = controller.get_input(ident)
+        if c_input:
+            c_input.update()
+
     def load_for_identifier(self, identifier: InputIdentifier, state: int):
         self.sidebar.active_identifier = identifier
 
         controller = gl.app.main_win.get_active_controller()
         if controller is None:
             return
-        
+
         c_input = controller.get_input(identifier)
 
         self.state_switcher.load_for_identifier(identifier, state)
@@ -293,11 +340,32 @@ class KeyEditor(Gtk.Box):
 
         self.remove_state_button.set_visible(self.state_switcher.get_n_states() > 1)
 
-        self.icon_selector.load_for_identifier(identifier, state)
-        self.image_editor.load_for_identifier(identifier, state)
-        self.label_editor.load_for_identifier(identifier, state)
+        is_touch_key = isinstance(identifier, Input.TouchKey)
+
+        self.icon_selector.set_visible(not is_touch_key)
+        self.image_editor.set_visible(not is_touch_key)
+        self.label_editor.set_visible(not is_touch_key)
+        self.background_editor.set_visible(not is_touch_key)
+        self.touch_key_color_group.set_visible(is_touch_key)
+
+        if is_touch_key:
+            color = c_input.get_active_state().get_color() if c_input else (0, 0, 0)
+            rgba = Gdk.RGBA()
+            rgba.red = color[0] / 255.0
+            rgba.green = color[1] / 255.0
+            rgba.blue = color[2] / 255.0
+            rgba.alpha = 1.0
+            self.touch_key_color_button.handler_block_by_func(self.on_touch_key_color_changed)
+            self.touch_key_color_button.set_rgba(rgba)
+            self.touch_key_color_button.handler_unblock_by_func(self.on_touch_key_color_changed)
+        else:
+            self.icon_selector.load_for_identifier(identifier, state)
+            self.image_editor.load_for_identifier(identifier, state)
+            self.label_editor.load_for_identifier(identifier, state)
+
         self.action_editor.load_for_identifier(identifier, state)
-        self.background_editor.load_for_identifier(identifier, state)
+        if not is_touch_key:
+            self.background_editor.load_for_identifier(identifier, state)
 
 class PageEditor(Gtk.Box):
     def __init__(self, **kwargs):
